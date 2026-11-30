@@ -128,7 +128,7 @@ eframe      = { version = "0.37", optional = true }
 # The default libappindicator backend exports custom images as an absolute
 # IconName without IconPixmap. Pantheon Wingpanel registers that item but cannot
 # render it. KSNI exports the same bounded RGBA state disc as IconPixmap.
-tray-icon   = { version = "0.26", optional = true, default-features = false, features = ["ksni"] }
+tray-icon   = { version = "0.27", optional = true, default-features = false, features = ["ksni"] }
 notify-rust = { version = "4.17", optional = true }
 arboard     = { version = "3.6", optional = true }
 # GTK 3 file dialog on Linux (the tray already needs GTK there), native
