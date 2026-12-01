@@ -789,6 +789,7 @@ sent on a later sync tick.
 [registration]
 enable = true                 # FERROGATE_REGISTRATION_ENABLE
 assisted = true               # allow `mia app register --exe` / the tray
+accept_container_callers = false  # FERROGATE_REGISTRATION_ACCEPT_CONTAINER_CALLERS (Linux, see below)
 max_per_uid_per_hour = 10     # plus 60 per hour for the whole host
 max_open_per_uid = 50         # open (queued/pending) requests per user, 1..=100
 max_file_size_mib = 2048
@@ -808,11 +809,68 @@ The path MIA reports for a binary, and matches against path-constrained
 allowlist entries, must name the hashed file in MIA's own mount namespace
 (same device and inode), and a calling process must share MIA's mount
 namespace and root. Applications in containers or other mount namespaces
-(Flatpak, Snap, `unshare`) therefore cannot register and never match a path
-constraint, and the `mia` service must run in the host's initial mount
-namespace: do not add `PrivateTmp=`, `ProtectSystem=` or similar systemd
-drop-ins. `path_protected` is reported on Linux only; macOS and Windows never
-set it until their ACL and DACL checks exist.
+(Flatpak, Snap, `unshare`) therefore never match a path constraint, and by
+default cannot register either (`file_not_eligible`, `path_unresolved` in the
+log). The `mia` service must run in the host's initial mount namespace: do
+not add `PrivateTmp=`, `ProtectSystem=` or similar systemd drop-ins.
+`path_protected` is reported on Linux only; macOS and Windows never set it
+until their ACL and DACL checks exist.
+
+##### Container callers: `accept_container_callers` (Linux, opt-in)
+
+A containerised application that reaches MIA through a bind-mounted helper
+socket already gets tokens once allowlisted (the caller hash comes from
+`/proc/<pid>/exe`; it simply has no path). With
+`registration.accept_container_callers = true`
+(`FERROGATE_REGISTRATION_ACCEPT_CONTAINER_CALLERS=1`) it can also ask for its
+own approval (`RegisterSelf`). Assisted requests from a container
+(`RegisterFile`, `mia app register --exe`) are unchanged and still refused.
+
+- Only a caller that does **not** share MIA's mount namespace and root, and
+  only when its path does not bind, takes this route. A caller in MIA's own
+  namespace whose path does not bind stays refused, and with the setting off
+  nothing changes.
+- The image is opened once through `/proc/<pid>/exe` and hashed from that
+  descriptor; the hash must equal the one the caller authenticated with
+  (`binary_changed` otherwise). No path is resolved for a decision: the
+  request is **origin 5, "self, path unbound"**, its path is a display
+  string `(container) <path as the kernel renders it>`, it carries
+  `ima_unverified` as other Linux self-registrations do, and never
+  `path_protected` or any other path-derived flag (no dpkg or bundle lookup
+  either). The uid is the host-view uid from `SO_PEERCRED`.
+- Optional labels — the container id from the caller's cgroup, its mount and
+  PID namespace inodes and the first line of its `uid_map` — are read between
+  two reads of the process start time and dropped if it changed or
+  `/proc/<pid>/exe` no longer names the hashed image. They are unverified
+  hints for the approver, never identity.
+- Locally, a container request is deduplicated on requester, target uid and
+  hash: the same binary shown at another path or in another container is the
+  same open request.
+- CMIS records it in a placeholder lineage keyed on the hash (never on the
+  path), refuses an exact-path or auto-update approval for it, and the
+  approval admits exactly `(host, uid, SHA-384)`. The approver sees origin
+  "self — container, path unverified", the uid, the SHA-384, the display
+  path, the labels and a reminder to verify the hash against the image.
+- An older CMIS refuses origin 5 (`INVALID_ARGUMENT`): MIA logs
+  `server_unsupported` and keeps the request queued, offering it again every
+  six hours. Roll out CMIS first, then the agents, and enable the setting
+  only on hosts that run containerised callers.
+
+Residual risks the approver accepts with such an approval:
+
+- It admits the **same uid running the same bytes in any container** on the
+  host (or on the host itself, with no path): containers sharing an image and
+  a uid cannot be told apart.
+- The hash covers only the executable. A .NET apphost (`NetRisk.Api`) or any
+  launcher's hash does not cover the managed assemblies (`*.dll`) or scripts
+  it loads; an approval of it admits whatever code sits beside it. Prefer
+  single-file or self-contained builds, and treat interpreters as such.
+- The uid is the **host view**: with user-namespace remapping, container uid
+  0 shows as e.g. 100000, and every container sharing that mapping shares the
+  approval.
+- Every new image build is a new hash and a new request; the old approval
+  stays active until it expires. **Revoke superseded hashes** when a new
+  image is rolled out.
 
 #### Installing `allowlist.key`: `mia allowlist-key`
 

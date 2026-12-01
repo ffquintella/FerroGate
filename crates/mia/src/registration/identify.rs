@@ -21,15 +21,39 @@
 //! user controls. An unbound path is refused as `path_unresolved`. A running
 //! image deleted on disk keeps its last path but is never `path_protected`.
 
+//! **Container callers** (`registration.accept_container_callers`, off by
+//! default): a `RegisterSelf` caller that does not share the daemon's mount
+//! namespace and root is identified from the same open image, hash checked
+//! as always, but with no path at all: an origin-5 request whose
+//! `canonical_path` is a display string ([`UNBOUND_PATH_PREFIX`]), with no
+//! path-derived flag and no path-based version source.
+
 use std::fs::File;
 
 #[cfg(unix)]
 use ferro_appid::CanonicalPath;
 use ferro_appid::{IdentifyError, IdentifyOptions, Limits, Platform, RiskFlags, VersionSources};
-use ferro_svid::app_docs::{BinaryDesc, SignerDesc};
+use ferro_svid::app_docs::{BinaryDesc, CallerContext, SignerDesc};
 use mia_helper_proto::RegErrorCode;
 
 use crate::helper::auth::CallerIdentity;
+
+/// Prefix of an unbound caller's display path. A canonical path is always
+/// absolute, so no bound path ever starts with it.
+pub const UNBOUND_PATH_PREFIX: &str = "(container) ";
+
+/// Longest shown part of an unbound display path, in characters (≤ 4096
+/// bytes with the prefix, the document's limit).
+const MAX_UNBOUND_DISPLAY_CHARS: usize = 1000;
+
+/// Flags that describe the file a path names in the daemon's namespace:
+/// never set for an unbound caller, whose path names nothing here.
+const PATH_DERIVED_FLAGS: u32 = RiskFlags::PATH_PROTECTED
+    | RiskFlags::USER_WRITABLE_PATH
+    | RiskFlags::WORLD_WRITABLE
+    | RiskFlags::TEMP_DIR
+    | RiskFlags::NETWORK_PATH
+    | RiskFlags::DELETED_ON_DISK;
 
 /// Identification settings (`[registration]`).
 #[derive(Debug, Clone)]
@@ -48,6 +72,55 @@ pub struct IdentifyConfig {
 pub struct Identified {
     /// The request's `binary` description.
     pub binary: BinaryDesc,
+    /// The caller's path did not bind (origin 5): `binary.canonical_path`
+    /// is a display string only.
+    pub unbound: bool,
+    /// Unbound callers only: informational labels, when readable.
+    pub caller_context: Option<CallerContext>,
+}
+
+/// Where a running image is, as far as the daemon can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Located {
+    /// A path bound to the image (or, `deleted`, where the image was).
+    Bound { path: String, deleted: bool },
+    /// No path binds: `rendered` is the path as the kernel renders it,
+    /// shown to the approver and used for nothing else.
+    #[cfg_attr(windows, allow(dead_code))] // Windows callers always have a path.
+    Unbound { rendered: Option<String> },
+}
+
+/// Where the running image is (pure): its `bound` path; otherwise, for a
+/// caller that does not resolve paths as the daemon does (`shares_view`
+/// false) and only with `accept_container_callers`, unbound. Everything
+/// else is `path_unresolved`, exactly as without the setting.
+#[cfg(unix)]
+fn locate(
+    bound: Option<CanonicalPath>,
+    shares_view: bool,
+    accept_container_callers: bool,
+    rendered: impl FnOnce() -> Option<String>,
+) -> Result<Located, IdentifyFailure> {
+    match bound {
+        Some(c) => Ok(Located::Bound {
+            path: c.path,
+            deleted: c.deleted_on_disk,
+        }),
+        None if accept_container_callers && !shares_view => Ok(Located::Unbound {
+            rendered: rendered(),
+        }),
+        None => Err(IdentifyFailure::NotEligible("path_unresolved")),
+    }
+}
+
+/// The display path of an unbound caller: [`UNBOUND_PATH_PREFIX`] and the
+/// kernel's rendering, cleaned of control characters and bounded.
+#[must_use]
+pub fn unbound_display(rendered: Option<&str>) -> String {
+    let shown = rendered
+        .and_then(|p| ferro_appid::version::clean(p, MAX_UNBOUND_DISPLAY_CHARS))
+        .unwrap_or_else(|| "(unresolved)".to_string());
+    format!("{UNBOUND_PATH_PREFIX}{shown}")
 }
 
 /// Why a binary cannot be registered.
@@ -77,12 +150,32 @@ impl IdentifyFailure {
 }
 
 /// The running image of the authenticated `caller` (`RegisterSelf`).
+/// `accept_container_callers` is `registration.accept_container_callers`.
 pub fn running_image(
     caller: &CallerIdentity,
     cfg: &IdentifyConfig,
+    accept_container_callers: bool,
 ) -> Result<Identified, IdentifyFailure> {
-    let (mut file, canonical, deleted) = open_running_image(caller)?;
-    let mut ident = describe(&mut file, &canonical, deleted, cfg)?;
+    let (mut file, located) = open_running_image(caller, accept_container_callers)?;
+    let mut ident = identify_located(&mut file, located, caller, cfg)?;
+    if ident.unbound {
+        ident.caller_context = labels(caller.pid, &file);
+    }
+    Ok(ident)
+}
+
+/// Hash and describe the opened running image at `located`; refuse it
+/// unless its hash is the one the caller authenticated with.
+fn identify_located(
+    file: &mut File,
+    located: Located,
+    caller: &CallerIdentity,
+    cfg: &IdentifyConfig,
+) -> Result<Identified, IdentifyFailure> {
+    let mut ident = match located {
+        Located::Bound { path, deleted } => describe(file, &path, deleted, cfg)?,
+        Located::Unbound { rendered } => describe_unbound(file, rendered.as_deref(), cfg)?,
+    };
     if ident.binary.sha384 != caller.bin_sha {
         return Err(IdentifyFailure::NotEligible("binary_changed"));
     }
@@ -92,34 +185,56 @@ pub fn running_image(
     Ok(ident)
 }
 
+/// Linux: the labels of an unbound caller (see [`super::container`]).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn labels(pid: u32, image: &File) -> Option<CallerContext> {
+    super::container::collect(&super::container::LinuxProc::new(pid, image))
+}
+
+/// No container labels outside Linux.
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn labels(_pid: u32, _image: &File) -> Option<CallerContext> {
+    None
+}
+
 #[cfg(unix)]
-fn open_running_image(caller: &CallerIdentity) -> Result<(File, String, bool), IdentifyFailure> {
+fn open_running_image(
+    caller: &CallerIdentity,
+    accept_container_callers: bool,
+) -> Result<(File, Located), IdentifyFailure> {
     // Linux: the kernel's handle on the running image, even when the file was
     // replaced or removed on disk; its path counts only when the process
     // shares the daemon's mount namespace and root, and is bound to the
     // image (a deleted image keeps its last path). macOS: the path the
     // authenticator resolved from the process, bound to the opened file.
     #[cfg(not(target_os = "macos"))]
-    let (file, canonical) = {
+    let (file, located) = {
+        use crate::helper::exe_path;
         let file = File::open(format!("/proc/{}/exe", caller.pid))
             .map_err(|_| IdentifyFailure::NotEligible("exe_unreadable"))?;
-        let canonical = crate::helper::exe_path::of_running_image(caller.pid, &file)
-            .ok_or(IdentifyFailure::NotEligible("path_unresolved"))?;
-        (file, canonical)
+        let bound = exe_path::of_running_image(caller.pid, &file);
+        let shares = bound.is_some() || exe_path::shares_view(caller.pid);
+        // The rendering of the descriptor already hashed, not a new lookup.
+        let rendered = || exe_path::of_open_file(&file).ok().map(|c| c.path);
+        let located = locate(bound, shares, accept_container_callers, rendered)?;
+        (file, located)
     };
+    // macOS has no mount namespace to bind across: a path that does not
+    // bind is refused whatever the setting.
     #[cfg(target_os = "macos")]
-    let (file, canonical) = {
+    let (file, located) = {
         let path = caller
             .exe_path
             .as_deref()
             .ok_or(IdentifyFailure::NotEligible("exe_unresolved"))?;
         let file = File::open(path).map_err(|_| IdentifyFailure::NotEligible("exe_unreadable"))?;
-        let resolved = crate::helper::exe_path::of_open_file(&file)
-            .map_err(|_| IdentifyFailure::NotEligible("path_unresolved"))?;
-        let canonical = bound(&file, resolved, false)?;
-        (file, canonical)
+        let bound = crate::helper::exe_path::of_open_file(&file)
+            .ok()
+            .and_then(|resolved| crate::helper::exe_path::bind(&file, resolved, false));
+        let located = locate(bound, true, accept_container_callers, || None)?;
+        (file, located)
     };
-    Ok((file, canonical.path, canonical.deleted_on_disk))
+    Ok((file, located))
 }
 
 /// `resolved` bound to `file` ([`crate::helper::exe_path::bind`]), or
@@ -135,13 +250,22 @@ fn bound(
 }
 
 #[cfg(windows)]
-fn open_running_image(caller: &CallerIdentity) -> Result<(File, String, bool), IdentifyFailure> {
+fn open_running_image(
+    caller: &CallerIdentity,
+    _accept_container_callers: bool,
+) -> Result<(File, Located), IdentifyFailure> {
     let path = caller
         .exe_path
         .clone()
         .ok_or(IdentifyFailure::NotEligible("exe_unresolved"))?;
     let file = File::open(&path).map_err(|_| IdentifyFailure::NotEligible("exe_unreadable"))?;
-    Ok((file, path, false))
+    Ok((
+        file,
+        Located::Bound {
+            path,
+            deleted: false,
+        },
+    ))
 }
 
 /// A descriptor the client opened and passed (`RegisterFile`, Unix).
@@ -199,24 +323,7 @@ fn describe(
     deleted_on_disk: bool,
     cfg: &IdentifyConfig,
 ) -> Result<Identified, IdentifyFailure> {
-    let platform = Platform::current();
-    let opts = IdentifyOptions {
-        platform,
-        limits: Limits {
-            max_file_size: cfg.max_file_size,
-            ..Limits::default()
-        },
-        sources: cfg.sources,
-        exe_owner: owner_of(file),
-        ..IdentifyOptions::default()
-    };
-    // Platform signature verification (Authenticode, Apple code signing)
-    // feeding the signer summary is a follow-up; without it a PE or Mach-O
-    // binary is flagged `unsigned` and never anchors on a signer.
-    let ident = ferro_appid::identify(file, canonical, None, &opts).map_err(|e| match e {
-        IdentifyError::FileTooLarge => IdentifyFailure::TooLarge,
-        IdentifyError::Io(e) => IdentifyFailure::Internal(e.to_string()),
-    })?;
+    let ident = appid(file, canonical, cfg.sources, cfg)?;
     let mut flags = ident.flags.0 | super::flags::path_flags(canonical);
     if deleted_on_disk {
         // The path now names another file (or nothing): what protects it
@@ -224,23 +331,86 @@ fn describe(
         flags &= !RiskFlags::PATH_PROTECTED;
         flags |= RiskFlags::DELETED_ON_DISK;
     }
-    let signer: Option<SignerDesc> = None;
     Ok(Identified {
-        binary: BinaryDesc {
-            canonical_path: canonical.to_string(),
-            platform: platform.code(),
-            sha384: ident.sha384,
-            size: ident.size,
-            format: ident.format.code(),
-            declared_version: ident.version.declared_version,
-            version_source: ident.version.source.code(),
-            product_name: ident.version.product_name,
-            bundle_id: ident.version.bundle_id,
-            package_name: ident.version.package_name,
-            signer,
-            flags: flags & ferro_appid::RiskFlags::HOST_SETTABLE,
-        },
+        binary: binary_desc(ident, canonical.to_string(), flags),
+        unbound: false,
+        caller_context: None,
     })
+}
+
+/// Hash and describe the open running image of an unbound caller. Its
+/// rendered path names nothing in the daemon's namespace, so it feeds no
+/// file-system flag and no path-based version source (the host's dpkg
+/// database or a bundle beside it would describe another file); only the
+/// interpreter warning reads its file name, which can only add caution.
+fn describe_unbound(
+    file: &mut File,
+    rendered: Option<&str>,
+    cfg: &IdentifyConfig,
+) -> Result<Identified, IdentifyFailure> {
+    let display = unbound_display(rendered);
+    let sources = VersionSources {
+        plist: false,
+        dpkg: false,
+        ..cfg.sources
+    };
+    let ident = appid(file, rendered.unwrap_or(&display), sources, cfg)?;
+    let flags = ident.flags.0 & !PATH_DERIVED_FLAGS;
+    Ok(Identified {
+        binary: binary_desc(ident, display, flags),
+        unbound: true,
+        caller_context: None,
+    })
+}
+
+/// `ferro-appid` identification of the open `file`, named `name`.
+fn appid(
+    file: &mut File,
+    name: &str,
+    sources: VersionSources,
+    cfg: &IdentifyConfig,
+) -> Result<ferro_appid::Identification, IdentifyFailure> {
+    let opts = IdentifyOptions {
+        platform: Platform::current(),
+        limits: Limits {
+            max_file_size: cfg.max_file_size,
+            ..Limits::default()
+        },
+        sources,
+        exe_owner: owner_of(file),
+        ..IdentifyOptions::default()
+    };
+    // Platform signature verification (Authenticode, Apple code signing)
+    // feeding the signer summary is a follow-up; without it a PE or Mach-O
+    // binary is flagged `unsigned` and never anchors on a signer.
+    ferro_appid::identify(file, name, None, &opts).map_err(|e| match e {
+        IdentifyError::FileTooLarge => IdentifyFailure::TooLarge,
+        IdentifyError::Io(e) => IdentifyFailure::Internal(e.to_string()),
+    })
+}
+
+/// The request's `binary` for `ident` at `canonical_path`, with `flags`
+/// masked to what a host may set.
+fn binary_desc(
+    ident: ferro_appid::Identification,
+    canonical_path: String,
+    flags: u32,
+) -> BinaryDesc {
+    let signer: Option<SignerDesc> = None;
+    BinaryDesc {
+        canonical_path,
+        platform: Platform::current().code(),
+        sha384: ident.sha384,
+        size: ident.size,
+        format: ident.format.code(),
+        declared_version: ident.version.declared_version,
+        version_source: ident.version.source.code(),
+        product_name: ident.version.product_name,
+        bundle_id: ident.version.bundle_id,
+        package_name: ident.version.package_name,
+        signer,
+        flags: flags & RiskFlags::HOST_SETTABLE,
+    }
 }
 
 #[cfg(unix)]
@@ -403,13 +573,153 @@ mod tests {
             max_file_size: 2 * 1024 * 1024 * 1024,
             ..cfg()
         };
-        let ident = running_image(&caller, &big).unwrap();
-        assert_eq!(ident.binary.sha384, sha);
+        for accept in [false, true] {
+            // A caller that shares the daemon's view is bound either way.
+            let ident = running_image(&caller, &big, accept).unwrap();
+            assert_eq!(ident.binary.sha384, sha);
+            assert!(!ident.unbound);
+            assert!(ident.caller_context.is_none());
+        }
         let impostor = CallerIdentity::new(std::process::id(), 0, 0, [7; 48])
             .with_exe_path(exe.to_str().unwrap());
         assert_eq!(
-            running_image(&impostor, &big).unwrap_err(),
+            running_image(&impostor, &big, false).unwrap_err(),
             IdentifyFailure::NotEligible("binary_changed")
         );
+    }
+
+    fn bound_at(path: &str) -> CanonicalPath {
+        CanonicalPath {
+            path: path.to_string(),
+            deleted_on_disk: false,
+        }
+    }
+
+    /// The setting off is today's behaviour: a path that does not bind is
+    /// `path_unresolved`, and the kernel's rendering is never even asked.
+    #[test]
+    fn container_callers_off_keep_refusing_an_unbound_path() {
+        let never = || -> Option<String> { panic!("rendered asked with the setting off") };
+        for shares_view in [false, true] {
+            assert_eq!(
+                locate(None, shares_view, false, never).unwrap_err(),
+                IdentifyFailure::NotEligible("path_unresolved")
+            );
+        }
+        assert_eq!(
+            locate(Some(bound_at("/opt/a")), false, false, never).unwrap(),
+            Located::Bound {
+                path: "/opt/a".into(),
+                deleted: false
+            }
+        );
+    }
+
+    /// The setting on admits only a caller in another mount namespace or
+    /// root; a same-view caller whose path does not bind stays refused.
+    #[test]
+    fn container_callers_on_unbind_only_a_foreign_view() {
+        let rendered = || Some("/app/api".to_string());
+        assert_eq!(
+            locate(None, false, true, rendered).unwrap(),
+            Located::Unbound {
+                rendered: Some("/app/api".into())
+            }
+        );
+        assert_eq!(
+            locate(None, true, true, rendered).unwrap_err(),
+            IdentifyFailure::NotEligible("path_unresolved")
+        );
+        assert!(matches!(
+            locate(Some(bound_at("/opt/a")), false, true, rendered).unwrap(),
+            Located::Bound { .. }
+        ));
+    }
+
+    /// An unbound caller is hashed from the descriptor opened once: the
+    /// file replaced on disk afterwards changes nothing, the call-time
+    /// hash is still enforced, and no path-derived flag is ever set (the
+    /// image sits in a temporary directory, which a bound path would flag).
+    #[test]
+    fn an_unbound_caller_is_hashed_from_its_descriptor_without_path_flags() {
+        let dir = scratch("unbound");
+        let path = dir.join("api");
+        write_exec(&path, b"#!/bin/true\nv1", 0o755);
+        let sha = crate::helper::auth::bin_sha384(b"#!/bin/true\nv1");
+        let mut file = File::open(&path).unwrap();
+        // Replaced on disk after the open: the descriptor still holds v1.
+        let next = dir.join("api.new");
+        write_exec(&next, b"#!/bin/true\nv2", 0o755);
+        std::fs::rename(&next, &path).unwrap();
+        let rendered = path.to_str().unwrap().to_string();
+        let caller = CallerIdentity::new(4242, 1000, 1000, sha);
+        let unbound = || Located::Unbound {
+            rendered: Some(rendered.clone()),
+        };
+
+        let ident = identify_located(&mut file, unbound(), &caller, &cfg()).unwrap();
+        assert!(ident.unbound);
+        assert_eq!(ident.binary.sha384, sha);
+        assert_eq!(
+            ident.binary.canonical_path,
+            format!("(container) {rendered}")
+        );
+        assert_eq!(ident.binary.flags & PATH_DERIVED_FLAGS, 0);
+        assert_eq!(ident.binary.package_name, None, "no dpkg lookup by path");
+
+        // The same image as a bound path would carry `temp_dir`.
+        let mut again = File::open(dir.join("api")).unwrap();
+        let v2 = CallerIdentity::new(
+            4242,
+            1000,
+            1000,
+            crate::helper::auth::bin_sha384(b"#!/bin/true\nv2"),
+        );
+        let bound = Located::Bound {
+            path: rendered.clone(),
+            deleted: false,
+        };
+        let flagged = identify_located(&mut again, bound, &v2, &cfg()).unwrap();
+        assert_ne!(flagged.binary.flags & RiskFlags::TEMP_DIR, 0);
+
+        // The call-time hash is enforced for an unbound caller too.
+        let mut file = File::open(&path).unwrap();
+        assert_eq!(
+            identify_located(&mut file, unbound(), &caller, &cfg()).unwrap_err(),
+            IdentifyFailure::NotEligible("binary_changed")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file name still raises the interpreter warning: it can only add
+    /// caution, never trust.
+    #[test]
+    fn an_unbound_interpreter_is_still_flagged() {
+        let dir = scratch("unbound-interp");
+        let path = dir.join("python3");
+        write_exec(&path, b"#!/bin/true\npy", 0o755);
+        let caller =
+            CallerIdentity::new(1, 0, 0, crate::helper::auth::bin_sha384(b"#!/bin/true\npy"));
+        let located = Located::Unbound {
+            rendered: Some("/usr/bin/python3".into()),
+        };
+        let ident =
+            identify_located(&mut File::open(&path).unwrap(), located, &caller, &cfg()).unwrap();
+        assert_ne!(ident.binary.flags & RiskFlags::INTERPRETER, 0);
+        assert_eq!(ident.binary.flags & RiskFlags::PATH_PROTECTED, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_unbound_display_path_is_marked_cleaned_and_bounded() {
+        assert_eq!(unbound_display(None), "(container) (unresolved)");
+        assert_eq!(
+            unbound_display(Some("/app/a\u{1b}[31m\u{202e}b")),
+            "(container) /app/a[31mb"
+        );
+        let long = format!("/{}", "\u{1F600}".repeat(4000));
+        let shown = unbound_display(Some(&long));
+        assert!(shown.len() <= 4096, "within the document's path limit");
+        assert!(shown.starts_with(UNBOUND_PATH_PREFIX));
     }
 }

@@ -173,11 +173,28 @@ pub fn also_revocable(detail: &GetAppRequestResponse) -> Vec<ApprovalInfo> {
 /// test.
 pub const UNKNOWN_PATH: &str = "(unknown path: proposed by a pre-F19 agent)";
 
-/// Whether `request` has no real path (a pre-F19 proposal): the server only
-/// accepts an any-path scope for it (`INVALID_ARGUMENT path_unknown`).
+/// The prefix of the display path CMIS gives a container caller's request
+/// (origin 5: its host could not bind the path). Kept equal to
+/// `cmis::apps::unbound::UNBOUND_PATH_PREFIX` by a test.
+pub const UNBOUND_PATH_PREFIX: &str = "(container, path unverified) ";
+
+/// The origin shown for a container caller's request (recorded as `self`).
+pub const UNBOUND_ORIGIN_LABEL: &str = "self \u{2014} container, path unverified";
+
+/// Whether `request` comes from a container caller whose path its host
+/// could not bind: approve it only after checking its SHA-384 against the
+/// image; the server accepts only a manual, any-path approval for it.
+#[must_use]
+pub fn request_path_unbound(request: &ferro_proto::admin_v1::AppRequestInfo) -> bool {
+    request.canonical_path.starts_with(UNBOUND_PATH_PREFIX)
+}
+
+/// Whether `request` has no real path (a pre-F19 proposal, or a container
+/// caller's unbound path): the server only accepts an any-path scope for it
+/// (`INVALID_ARGUMENT path_unknown`).
 #[must_use]
 pub fn request_path_unknown(request: &ferro_proto::admin_v1::AppRequestInfo) -> bool {
-    request.canonical_path == UNKNOWN_PATH
+    request.canonical_path == UNKNOWN_PATH || request_path_unbound(request)
 }
 
 /// The terms of a new approval as chosen in a dialog.
@@ -500,6 +517,23 @@ mod tests {
         assert!(!request_path_unknown(&r));
         r.canonical_path = UNKNOWN_PATH.into();
         assert!(request_path_unknown(&r));
+        assert!(!request_path_unbound(&r));
+    }
+
+    #[test]
+    fn unbound_path_matches_the_server_prefix() {
+        assert_eq!(
+            UNBOUND_PATH_PREFIX,
+            cmis::apps::unbound::UNBOUND_PATH_PREFIX
+        );
+        let mut r = AppRequestInfo {
+            canonical_path: cmis::apps::unbound::display_path("(container) /app/api"),
+            ..AppRequestInfo::default()
+        };
+        assert!(request_path_unbound(&r));
+        assert!(request_path_unknown(&r), "any-path only");
+        r.canonical_path = "/app/api".into();
+        assert!(!request_path_unbound(&r));
     }
 
     fn detail(flags: u32, signer_now: &str, signer_before: &str) -> GetAppRequestResponse {

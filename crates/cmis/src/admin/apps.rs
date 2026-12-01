@@ -449,9 +449,10 @@ async fn request_full(cluster: &Cluster, r: &RequestRow) -> Result<AppRequestInf
 }
 
 /// An exact-path scope needs a lineage with a real path: a legacy import has
-/// no lineage, and a pre-F19 proposal only a placeholder
-/// ([`crate::apps::proposals`]); an exact path there would never match
-/// (`INVALID_ARGUMENT path_unknown` on `field`).
+/// no lineage, a pre-F19 proposal only a placeholder
+/// ([`crate::apps::proposals`]), and so has a container caller whose path
+/// its host could not bind ([`crate::apps::unbound`]); an exact path there
+/// would never match (`INVALID_ARGUMENT path_unknown` on `field`).
 async fn require_known_path(
     cluster: &Cluster,
     lineage_id: &str,
@@ -462,8 +463,34 @@ async fn require_known_path(
         .await
         .map_err(ledger_status)?
     {
-        Some(l) if !crate::apps::proposals::is_unknown_path(&l) => Ok(()),
+        Some(l)
+            if !crate::apps::proposals::is_unknown_path(&l)
+                && !crate::apps::unbound::is_unbound_path(&l) =>
+        {
+            Ok(())
+        }
         _ => Err(invalid_field("path_unknown", Some(field))),
+    }
+}
+
+/// `AutoSamePathUser` approves later binaries "at the same path": refused
+/// for a container caller's lineage, whose path its host could not bind
+/// (`INVALID_ARGUMENT path_unbound` on `field`). Each new image there is a
+/// new request for a person.
+async fn refuse_auto_update_unbound(
+    cluster: &Cluster,
+    lineage_id: &str,
+    field: &'static str,
+) -> Result<(), Status> {
+    match cluster
+        .app_lineage(lineage_id)
+        .await
+        .map_err(ledger_status)?
+    {
+        Some(l) if crate::apps::unbound::is_unbound_path(&l) => {
+            Err(invalid_field("path_unbound", Some(field)))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -824,6 +851,10 @@ pub async fn approve_app_request(
             if terms.path_match == PathMatch::Exact {
                 require_known_path(cluster, &pending.lineage_id, "terms.path_match").await?;
             }
+            if terms.update_policy == UpdatePolicy::AutoSamePathUser {
+                refuse_auto_update_unbound(cluster, &pending.lineage_id, "terms.update_policy")
+                    .await?;
+            }
             ApprovalChoice::New {
                 approval_id: new_id(),
                 terms,
@@ -1012,6 +1043,9 @@ pub async fn update_approval(
     }
     if req.narrow_to_exact_path {
         require_known_path(cluster, &current.lineage_id, "narrow_to_exact_path").await?;
+    }
+    if update_policy == Some(UpdatePolicy::AutoSamePathUser) {
+        refuse_auto_update_unbound(cluster, &current.lineage_id, "update_policy").await?;
     }
     let expected_row_version = i64::try_from(req.expected_row_version)
         .map_err(|_| invalid_field("bad_value", Some("expected_row_version")))?;
@@ -1290,6 +1324,8 @@ pub async fn admin_register_application(
         requester_user_name: None,
         requested_by_admin_id: Some(ctx.admin_id.clone()),
         reason,
+        path_unbound: false,
+        caller_context: None,
         host_tier: host_tier.to_string(),
         proposer_spiffe_id: spiffe_id,
         binary,

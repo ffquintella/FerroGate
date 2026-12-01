@@ -82,9 +82,9 @@ impl FileKey {
     }
 
     /// The identity of what `path` leads to, following links (`stat`): for
-    /// the `/proc/<pid>/{ns/mnt,root}` magic links.
+    /// the `/proc/<pid>/{ns/mnt,root,exe}` magic links.
     #[cfg(all(unix, not(target_os = "macos")))]
-    fn of_target(path: impl AsRef<std::path::Path>) -> Option<Self> {
+    pub(crate) fn of_target(path: impl AsRef<std::path::Path>) -> Option<Self> {
         std::fs::metadata(path).ok().map(|m| Self::of_meta(&m))
     }
 }

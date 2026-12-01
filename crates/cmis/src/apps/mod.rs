@@ -20,6 +20,7 @@
 //!   (F19 §6.4);
 //! - [`proposals`]: a pre-F19 agent's `ProposeAllowlist` in `approvals`
 //!   mode, as `observed` requests (F19 §11 step 5);
+//! - [`unbound`]: origin-5 container callers, whose path is display only;
 //! - [`config`]: the `CMIS_APP_*` / `CMIS_APPROVAL_*` /
 //!   `CMIS_LEGACY_GETALLOWLIST` settings.
 //!
@@ -39,6 +40,7 @@ pub mod mode;
 pub mod proposals;
 pub mod status;
 pub mod sweep;
+pub mod unbound;
 pub mod v1;
 
 pub use config::AppConfig;

@@ -182,6 +182,7 @@ impl Host {
                 signer: None,
                 flags,
             },
+            caller_context: None,
         }
     }
 }

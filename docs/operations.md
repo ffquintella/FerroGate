@@ -600,7 +600,27 @@ administrator (ADR-0004).
   `CMIS_APP_AUTO_UPDATE_MAX_PER_DAY` (3) per lineage per day. The child copies
   the parent's expiry. Kill switches: `CMIS_APP_AUTO_UPDATE=off`,
   `CMIS_APP_AUTO_UPDATE_TIERS` (`tpm,host-key` by default; drop `host-key` to
-  exclude the software tier) and the per-lineage freeze.
+  exclude the software tier) and the per-lineage freeze. Never for a
+  container caller's request (below).
+- **Container callers (origin 5).** A MIA with
+  `registration.accept_container_callers` sends a containerised
+  application's self-registration as origin 5, "self, path unbound": the host
+  checked the image hash against the caller, but the path is display text
+  only. CMIS ignores it for every decision: the request goes to a placeholder
+  lineage keyed on the hash (`path_key` prefix `\0ferrogate-unbound-path-v1\0`),
+  is recorded as `self`, loses any path-derived flag the host sent
+  (`path_protected` above all) and is never auto-approved. Its display path
+  reads `(container, path unverified) <path>` and its note starts with a
+  reminder to verify the SHA-384 against the image, followed by the host's
+  unverified labels (container id, namespace inodes, `uid_map`) and the
+  requester's note. An approval must be any-path (`INVALID_ARGUMENT
+  path_unknown` otherwise) and manual (`path_unbound` for `AutoSamePathUser`,
+  also on a later edit); it admits exactly `(host, uid, SHA-384)`. The
+  request document is then version 2 (optional `caller_context`); version 1
+  stays valid. Upgrade CMIS before enabling the setting on agents: an older
+  CMIS refuses origin 5, and the agent keeps such requests queued. See
+  [mia.md](mia.md#container-callers-accept_container_callers-linux-opt-in)
+  for the residual risks the approver accepts.
 - **Decisions.** Viewers list and read; approvers approve, deny, edit, revoke,
   freeze and register directly (`ferrogate admin apps …`). Decisions and edits
   need a recent step-up. Expiry defaults to `CMIS_APPROVAL_DEFAULT_TTL_SECS`

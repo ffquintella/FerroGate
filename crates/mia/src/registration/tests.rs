@@ -106,6 +106,7 @@ fn config(dir: &std::path::Path) -> RegistrarConfig {
     RegistrarConfig {
         enable: true,
         assisted: true,
+        accept_container_callers: false,
         max_per_uid_per_hour: 10,
         max_open_per_uid: 50,
         ledger_path: dir.join("app-requests.cbor"),
@@ -522,6 +523,144 @@ async fn invalid_requests_are_refused_and_never_retried() {
     assert_eq!(state, LocalState::Refused);
     r.registrar.refresh(NOW + 300).await;
     assert_eq!(r.cmis.submitted().len(), 1);
+}
+
+/// A refusal naming `field`, as CMIS answers an invalid document.
+fn refusal(reason: &str, field: Option<&str>) -> Status {
+    let mut s = Status::invalid_argument(reason);
+    if let Some(f) = field {
+        s.metadata_mut()
+            .insert("x-ferrogate-field", f.parse().unwrap());
+    }
+    s
+}
+
+/// Queue an origin-5 request with labels, as `register` records one for a
+/// container caller (whose identification needs Linux `/proc`).
+async fn queue_unbound(r: &Rig) -> [u8; 16] {
+    use ferro_svid::app_docs::{BinaryDesc, CallerContext};
+    let doc = AppRequestDoc {
+        v: APP_REQUEST_V2,
+        host_uuid: String::new(),
+        issued_at: NOW,
+        client_request_id: [9; 16],
+        origin: ORIGIN_SELF_UNBOUND,
+        target_user: TargetUser {
+            kind: 1,
+            uid: Some(1000),
+            sid: None,
+            name: "alice".into(),
+        },
+        requested_by: RequestedBy {
+            uid: 1000,
+            name: "alice".into(),
+        },
+        reason: None,
+        binary: BinaryDesc {
+            canonical_path: "(container) /app/api".into(),
+            platform: 1,
+            sha384: [0x11; 48],
+            size: 10,
+            format: 1,
+            declared_version: None,
+            version_source: 0,
+            product_name: None,
+            bundle_id: None,
+            package_name: None,
+            signer: None,
+            flags: ferro_appid::RiskFlags::IMA_UNVERIFIED,
+        },
+        caller_context: Some(CallerContext {
+            container_id: Some("ab".repeat(32)),
+            ..CallerContext::default()
+        }),
+    };
+    let local_id = [0x55; 16];
+    let mut ledger = r.registrar.inner.ledger.lock().await;
+    ledger.insert(LedgerEntry {
+        local_id,
+        caller_request_id: [0x56; 16],
+        client_request_id: doc.client_request_id,
+        request_id: None,
+        approval_id: None,
+        requester_uid: 1000,
+        requester_sid: None,
+        target_uid: Some(1000),
+        path: doc.binary.canonical_path.clone(),
+        bin_sha: hex::encode([0x11; 48]),
+        state: LocalState::Queued,
+        revision: None,
+        deny_reason_code: None,
+        deny_message: None,
+        created_at: NOW,
+        updated_at: NOW,
+        next_attempt_at: NOW,
+        doc: Some(doc),
+    });
+    local_id
+}
+
+async fn entry_of(r: &Rig, local_id: &[u8; 16]) -> LedgerEntry {
+    r.registrar
+        .inner
+        .ledger
+        .lock()
+        .await
+        .get(local_id)
+        .cloned()
+        .unwrap()
+}
+
+/// An older CMIS refuses origin 5 (`origin`) or the version-2 document
+/// (`malformed`): the request stays queued and is offered again later,
+/// never refused for good.
+#[tokio::test]
+async fn an_older_cmis_leaves_container_requests_queued() {
+    for (reason, field) in [("bad_value", Some("origin")), ("malformed", None)] {
+        let r = rig(&format!("old-cmis-{reason}"));
+        let local_id = queue_unbound(&r).await;
+        r.cmis.will_submit(Err(refusal(reason, field)));
+        r.registrar.refresh(NOW).await;
+        let e = entry_of(&r, &local_id).await;
+        assert_eq!(e.state, LocalState::Queued, "{reason}");
+        assert!(e.doc.is_some(), "the document is kept for the retry");
+        assert_eq!(e.next_attempt_at, NOW + UNSUPPORTED_RETRY_SECS);
+        let sent = &r.cmis.submitted()[0];
+        assert_eq!(sent.origin, ORIGIN_SELF_UNBOUND);
+        assert_eq!(sent.v, APP_REQUEST_V2);
+        assert!(sent.caller_context.is_some());
+
+        // Not offered again before the wait …
+        r.registrar.refresh(NOW + 300).await;
+        assert_eq!(r.cmis.submitted().len(), 1);
+        // … then accepted once CMIS is upgraded.
+        r.cmis.will_submit(pending(7));
+        r.registrar.refresh(NOW + UNSUPPORTED_RETRY_SECS).await;
+        assert_eq!(entry_of(&r, &local_id).await.state, LocalState::Pending);
+    }
+}
+
+/// Any other refusal of a container request is final, and an older-CMIS
+/// answer for another origin keeps its meaning.
+#[tokio::test]
+async fn other_refusals_of_container_requests_stay_final() {
+    let r = rig("unbound-invalid");
+    let local_id = queue_unbound(&r).await;
+    r.cmis.will_submit(Err(refusal(
+        "field_too_long",
+        Some("binary.canonical_path"),
+    )));
+    r.registrar.refresh(NOW).await;
+    assert_eq!(entry_of(&r, &local_id).await.state, LocalState::Refused);
+
+    let origin = refusal("bad_value", Some("origin"));
+    assert!(refused_as_unsupported(ORIGIN_SELF_UNBOUND, &origin));
+    assert!(!refused_as_unsupported(1, &origin));
+    assert!(!refused_as_unsupported(2, &refusal("malformed", None)));
+    assert!(!refused_as_unsupported(
+        ORIGIN_SELF_UNBOUND,
+        &Status::permission_denied("malformed")
+    ));
 }
 
 #[cfg(unix)]

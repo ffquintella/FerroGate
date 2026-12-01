@@ -41,9 +41,60 @@ pub const MAX_ACCEPT_FORMATS: usize = 8;
 /// 0–6, 12 and 13). CMIS clears every other bit of `binary.flags`.
 pub const HOST_SETTABLE_FLAGS: u32 = 0b0011_0000_0111_1111;
 
-/// Request origins a host may claim: 1 self, 2 assisted, 4 observed
-/// (`admin_direct` is the admin RPC's).
-const HOST_ORIGINS: [u8; 3] = [1, 2, 4];
+/// Origin 5, **self, path unbound**: the caller's own running image, whose
+/// path the host could not bind in its own mount namespace (a containerised
+/// caller, `registration.accept_container_callers`). The image is hashed
+/// from the kernel's handle and checked against the caller's authenticated
+/// hash as for origin 1, but `binary.canonical_path` is a display string
+/// only: CMIS never derives a lineage, a path constraint or a path flag
+/// from it.
+pub const ORIGIN_SELF_UNBOUND: u8 = 5;
+
+/// Request origins a host may claim: 1 self, 2 assisted, 4 observed,
+/// 5 self with an unbound path (`admin_direct` is the admin RPC's).
+const HOST_ORIGINS: [u8; 4] = [1, 2, 4, ORIGIN_SELF_UNBOUND];
+
+/// The [`AppRequestDoc`] version that may carry [`AppRequestDoc::caller_context`].
+/// Only the request document has a version 2; every other host call
+/// document stays at [`DOC_VERSION`]. A version-1 request document is still
+/// valid, and encodes byte for byte as before.
+pub const APP_REQUEST_V2: u8 = 2;
+
+/// Longest [`CallerContext::container_id`] (a 64-hex-digit container id).
+pub const MAX_CONTAINER_ID_LEN: usize = 64;
+
+/// Longest [`CallerContext::uid_map`].
+pub const MAX_UID_MAP_LEN: usize = 64;
+
+/// Informational labels about an origin-5 caller, read by the host from
+/// `/proc` (F19 container callers). **Unauthenticated hints for the
+/// approver**: a process can influence its cgroup path, and none of these
+/// fields is ever used for a decision or an allowlist entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallerContext {
+    /// Container id found in the caller's cgroup path (lowercase hex,
+    /// ≤ [`MAX_CONTAINER_ID_LEN`]).
+    pub container_id: Option<String>,
+    /// Inode of the caller's mount namespace.
+    pub mnt_ns: Option<u64>,
+    /// Inode of the caller's PID namespace.
+    pub pid_ns: Option<u64>,
+    /// First line of the caller's `uid_map`, whitespace collapsed (digits
+    /// and single spaces, ≤ [`MAX_UID_MAP_LEN`]).
+    pub uid_map: Option<String>,
+}
+
+impl CallerContext {
+    /// Whether no label is set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.container_id.is_none()
+            && self.mnt_ns.is_none()
+            && self.pid_ns.is_none()
+            && self.uid_map.is_none()
+    }
+}
 
 /// The user an app request is for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +170,8 @@ pub struct BinaryDesc {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppRequestDoc {
-    /// Document version, [`DOC_VERSION`].
+    /// Document version: [`DOC_VERSION`], or [`APP_REQUEST_V2`] when the
+    /// document carries a `caller_context`.
     pub v: u8,
     /// Requesting host; must equal the SVID's.
     pub host_uuid: String,
@@ -128,7 +180,8 @@ pub struct AppRequestDoc {
     /// MIA's idempotency key (UUIDv4 bytes).
     #[serde(with = "fixed")]
     pub client_request_id: [u8; 16],
-    /// 1 self, 2 assisted, 4 observed.
+    /// 1 self, 2 assisted, 4 observed, 5 self with an unbound path
+    /// ([`ORIGIN_SELF_UNBOUND`]).
     pub origin: u8,
     /// The user the request is for.
     pub target_user: TargetUser,
@@ -138,6 +191,11 @@ pub struct AppRequestDoc {
     pub reason: Option<String>,
     /// The binary.
     pub binary: BinaryDesc,
+    /// Version 2, origin 5 only: informational labels about the caller.
+    /// Absent from the encoding when `None`, so a version-1 document keeps
+    /// its exact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_context: Option<CallerContext>,
 }
 
 /// The `GetAppRequestStatus` document.
@@ -308,13 +366,53 @@ fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8], max: usize) -> Result<T, A
     ciborium::from_reader(bytes).map_err(|e| AppDocError::Decode(e.to_string()))
 }
 
+/// The limits of a [`CallerContext`]: a hex container id and a `uid_map`
+/// line of digits and single spaces, both bounded.
+fn validate_context(c: &CallerContext) -> Result<(), AppDocError> {
+    if let Some(id) = &c.container_id {
+        if id.is_empty() || id.len() > MAX_CONTAINER_ID_LEN {
+            return Err(bad("caller_context.container_id", "field_too_long"));
+        }
+        if !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(bad("caller_context.container_id", "bad_value"));
+        }
+    }
+    if let Some(map) = &c.uid_map {
+        if map.is_empty() || map.len() > MAX_UID_MAP_LEN {
+            return Err(bad("caller_context.uid_map", "field_too_long"));
+        }
+        let well_formed = map.bytes().all(|b| b.is_ascii_digit() || b == b' ')
+            && !map.starts_with(' ')
+            && !map.ends_with(' ')
+            && !map.contains("  ");
+        if !well_formed {
+            return Err(bad("caller_context.uid_map", "bad_value"));
+        }
+    }
+    Ok(())
+}
+
 /// Check every F19 §7.2 limit of an [`AppRequestDoc`].
+///
+/// Version 1 and [`APP_REQUEST_V2`] are read; only version 2 may carry a
+/// `caller_context`, and only with origin [`ORIGIN_SELF_UNBOUND`]. Origin 5
+/// is a Linux, Unix-user request (container callers exist nowhere else).
 pub fn validate_app_request(doc: &AppRequestDoc) -> Result<(), AppDocError> {
-    if doc.v != DOC_VERSION {
+    if doc.v != DOC_VERSION && doc.v != APP_REQUEST_V2 {
         return Err(AppDocError::Version(doc.v));
     }
     check_host(&doc.host_uuid)?;
     one_of(doc.origin, &HOST_ORIGINS, "origin")?;
+    if let Some(c) = &doc.caller_context {
+        if doc.v < APP_REQUEST_V2 || doc.origin != ORIGIN_SELF_UNBOUND {
+            return Err(bad("caller_context", "bad_value"));
+        }
+        validate_context(c)?;
+    }
+    if doc.origin == ORIGIN_SELF_UNBOUND && (doc.target_user.kind != 1 || doc.binary.platform != 1)
+    {
+        return Err(bad("origin", "bad_value"));
+    }
     let t = &doc.target_user;
     one_of(t.kind, &[1, 2], "target_user.kind")?;
     if t.kind == 1 && t.uid.is_none() {
@@ -453,7 +551,23 @@ mod tests {
                 }),
                 flags: 1,
             },
+            caller_context: None,
         }
+    }
+
+    /// An origin-5 (container caller) request with labels.
+    fn unbound_request() -> AppRequestDoc {
+        let mut d = request();
+        d.v = APP_REQUEST_V2;
+        d.origin = ORIGIN_SELF_UNBOUND;
+        d.binary.canonical_path = "(container) /app/api".into();
+        d.caller_context = Some(CallerContext {
+            container_id: Some("ab".repeat(32)),
+            mnt_ns: Some(4_026_532_513),
+            pid_ns: Some(4_026_532_516),
+            uid_map: Some("0 100000 65536".into()),
+        });
+        d
     }
 
     #[test]
@@ -598,10 +712,10 @@ mod tests {
         d.host_uuid = "h".repeat(65);
         assert_eq!(field(d), "host_uuid");
         let mut d = request();
-        d.v = 2;
+        d.v = 3;
         assert!(matches!(
             encode_app_request(&d),
-            Err(AppDocError::Version(2))
+            Err(AppDocError::Version(3))
         ));
         assert!(matches!(
             decode_app_request(&vec![0u8; MAX_APP_REQUEST_BYTES + 1]),
@@ -615,6 +729,153 @@ mod tests {
             request_ids: vec![[0; 16]; MAX_STATUS_REQUEST_IDS + 1],
         };
         assert!(encode_app_status(&too_many).is_err());
+    }
+
+    #[test]
+    fn a_version_1_document_keeps_its_bytes_and_still_decodes() {
+        // No `caller_context` key at all: what an older CMIS (or MIA) wrote
+        // and reads is unchanged.
+        let r = request();
+        let bytes = encode_app_request(&r).unwrap();
+        assert!(!bytes.windows(14).any(|w| w == b"caller_context"));
+        assert_eq!(decode_app_request(&bytes).unwrap(), r);
+        // Origin 5 without labels is a valid version-1 document.
+        let mut d = unbound_request();
+        d.v = DOC_VERSION;
+        d.caller_context = None;
+        assert_eq!(
+            decode_app_request(&encode_app_request(&d).unwrap()).unwrap(),
+            d
+        );
+    }
+
+    #[test]
+    fn origin_5_and_its_caller_context_are_validated() {
+        let d = unbound_request();
+        assert_eq!(
+            decode_app_request(&encode_app_request(&d).unwrap()).unwrap(),
+            d
+        );
+
+        let field = |doc: AppRequestDoc| {
+            encode_app_request(&doc)
+                .unwrap_err()
+                .field()
+                .unwrap_or("none")
+        };
+        // Labels need version 2 …
+        let mut d = unbound_request();
+        d.v = DOC_VERSION;
+        assert_eq!(field(d), "caller_context");
+        // … and origin 5.
+        let mut d = unbound_request();
+        d.origin = 1;
+        assert_eq!(field(d), "caller_context");
+        // Origin 5 is a Linux, Unix-user request.
+        let mut d = unbound_request();
+        d.binary.platform = 2;
+        assert_eq!(field(d), "origin");
+        let mut d = unbound_request();
+        d.target_user = TargetUser {
+            kind: 2,
+            uid: Some(1001),
+            sid: Some("S-1-5-21-1-2-3-1001".into()),
+            name: "bob".into(),
+        };
+        assert_eq!(field(d), "origin");
+        // Bounded, well-formed labels.
+        let ctx = |c: CallerContext| {
+            let mut d = unbound_request();
+            d.caller_context = Some(c);
+            d
+        };
+        assert_eq!(
+            field(ctx(CallerContext {
+                container_id: Some("a".repeat(MAX_CONTAINER_ID_LEN + 1)),
+                ..CallerContext::default()
+            })),
+            "caller_context.container_id"
+        );
+        assert_eq!(
+            field(ctx(CallerContext {
+                container_id: Some("ABCD".into()),
+                ..CallerContext::default()
+            })),
+            "caller_context.container_id"
+        );
+        assert_eq!(
+            field(ctx(CallerContext {
+                uid_map: Some("0 1\n2".into()),
+                ..CallerContext::default()
+            })),
+            "caller_context.uid_map"
+        );
+        assert_eq!(
+            field(ctx(CallerContext {
+                uid_map: Some("1 ".repeat(40)),
+                ..CallerContext::default()
+            })),
+            "caller_context.uid_map"
+        );
+        assert_eq!(
+            field(ctx(CallerContext {
+                uid_map: Some(String::new()),
+                ..CallerContext::default()
+            })),
+            "caller_context.uid_map"
+        );
+        // An empty context is valid (and simply carries nothing).
+        assert!(encode_app_request(&ctx(CallerContext::default())).is_ok());
+        assert!(CallerContext::default().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_caller_context_field_is_rejected() {
+        #[derive(Serialize)]
+        struct ContextPlus<'a> {
+            #[serde(flatten)]
+            c: &'a CallerContext,
+            image_digest: &'a str,
+        }
+        #[derive(Serialize)]
+        struct RequestWith<'a> {
+            v: u8,
+            host_uuid: &'a str,
+            issued_at: i64,
+            #[serde(with = "fixed")]
+            client_request_id: [u8; 16],
+            origin: u8,
+            target_user: &'a TargetUser,
+            requested_by: &'a RequestedBy,
+            reason: Option<&'a str>,
+            binary: &'a BinaryDesc,
+            caller_context: ContextPlus<'a>,
+        }
+        let r = unbound_request();
+        let mut bytes = Vec::new();
+        ciborium::into_writer(
+            &RequestWith {
+                v: r.v,
+                host_uuid: &r.host_uuid,
+                issued_at: r.issued_at,
+                client_request_id: r.client_request_id,
+                origin: r.origin,
+                target_user: &r.target_user,
+                requested_by: &r.requested_by,
+                reason: None,
+                binary: &r.binary,
+                caller_context: ContextPlus {
+                    c: r.caller_context.as_ref().unwrap(),
+                    image_digest: "sha256:00",
+                },
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        assert!(matches!(
+            decode_app_request(&bytes),
+            Err(AppDocError::Decode(_))
+        ));
     }
 
     #[test]

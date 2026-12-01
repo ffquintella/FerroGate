@@ -78,8 +78,9 @@ pub use allowlist_v2::{
     ALLOWLIST_V2_SIGNING_CONTEXT,
 };
 pub use app_docs::{
-    AllowlistSyncDoc, AppDocError, AppRequestDoc, AppStatusDoc, ALLOWLIST_SYNC_CONTEXT,
-    APP_REQUEST_CONTEXT, APP_STATUS_CONTEXT,
+    AllowlistSyncDoc, AppDocError, AppRequestDoc, AppStatusDoc, CallerContext,
+    ALLOWLIST_SYNC_CONTEXT, APP_REQUEST_CONTEXT, APP_REQUEST_V2, APP_STATUS_CONTEXT,
+    ORIGIN_SELF_UNBOUND,
 };
 pub use claims::{AttestClaims, Cnf, SvidClaims};
 pub use crl::{

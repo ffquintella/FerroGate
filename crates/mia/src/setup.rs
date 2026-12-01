@@ -1388,6 +1388,9 @@ fn render_carried_tail(out: &mut String, c: &Carried) {
         if let Some(v) = reg.assisted {
             let _ = writeln!(out, "assisted = {v}");
         }
+        if let Some(v) = reg.accept_container_callers {
+            let _ = writeln!(out, "accept_container_callers = {v}");
+        }
         if let Some(v) = reg.max_per_uid_per_hour {
             let _ = writeln!(out, "max_per_uid_per_hour = {v}");
         }
@@ -1862,6 +1865,21 @@ mod tests {
         let plain = render(&Settings::default(), None, None);
         assert!(!plain.contains("[status]") && !plain.contains("[attestation.tpm]"));
         assert!(plain.contains("#backend = 'auto'"));
+    }
+
+    #[test]
+    fn render_carries_the_container_caller_switch() {
+        let existing = Config::from_toml(
+            "[registration]\naccept_container_callers = true\nmax_open_per_uid = 7\n",
+        )
+        .unwrap();
+        let s = Settings {
+            carried: Carried::from_existing(&existing),
+            ..Settings::default()
+        };
+        let back = Config::from_toml(&render(&s, None, None)).expect("rendered TOML parses");
+        assert_eq!(back.registration, existing.registration);
+        assert!(back.registration_accept_container_callers());
     }
 
     #[test]

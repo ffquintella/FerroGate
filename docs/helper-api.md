@@ -309,7 +309,16 @@ enum RegistrationResp {
   applies to the path a registration reports.
 - **`RegisterSelf`** identifies the caller's running image from one open file
   (Linux `/proc/<pid>/exe`) with `ferro-appid` — never executed — and refuses
-  it unless its SHA-384 equals the authenticated caller hash.
+  it unless its SHA-384 equals the authenticated caller hash. A caller whose
+  path does not bind is refused (`file_not_eligible`, `path_unresolved` in the
+  log), unless it runs outside the daemon's mount namespace and root and
+  `registration.accept_container_callers` is on (Linux, off by default): it
+  is then registered as origin 5, "self, path unbound", with the same hash
+  check, a display-only path `(container) <path>`, no path-derived flag and
+  optional unverified labels (container id, namespace inodes, `uid_map`).
+  The answer is the usual `Submitted { state }`, and `RequestStatus` shows the
+  display path; nothing in the wire protocol changes. See
+  [mia.md](mia.md#container-callers-accept_container_callers-linux-opt-in).
 - **`RegisterFile`** (`mia app register --exe`, the tray): the client opens the
   file itself and passes the descriptor with `SCM_RIGHTS`; the daemon refuses
   an `O_PATH` or write-only descriptor and anything that is not a regular file

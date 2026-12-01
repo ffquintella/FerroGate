@@ -295,6 +295,7 @@ async fn rig(tag: &str) -> Rig {
         RegistrarConfig {
             enable: true,
             assisted: true,
+            accept_container_callers: false,
             max_per_uid_per_hour: 10,
             max_open_per_uid: 50,
             ledger_path: dir.join("app-requests.cbor"),

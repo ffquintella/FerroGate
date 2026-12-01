@@ -711,14 +711,22 @@ fn print_binary(b: &AppBinaryInfo) {
 fn print_request(r: &AppRequestInfo) {
     println!("request_id:         {}", printable(&r.request_id));
     println!("state:              {}", request_state_name(r.state));
+    let unbound = ferrogate_admin_client::approvals::rules::request_path_unbound(r);
     println!(
         "kind/origin:        {} / {}",
         if r.kind == 2 { "update" } else { "register" },
-        request_origin_name(r.origin)
+        if unbound {
+            ferrogate_admin_client::approvals::rules::UNBOUND_ORIGIN_LABEL
+        } else {
+            request_origin_name(r.origin)
+        }
     );
     println!("host:               {}", printable(&r.host_uuid));
     println!("lineage:            {}", printable(&r.lineage_id));
     println!("path:               {}", printable(&r.canonical_path));
+    if unbound {
+        println!("                    verify the SHA-384 below against the container image");
+    }
     println!("user:               {}", user_label(r.target_user.as_ref()));
     println!("display_version:    {}", printable(&r.display_version));
     println!("flags:              0x{:x}", r.flags);

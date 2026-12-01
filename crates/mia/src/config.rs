@@ -613,6 +613,13 @@ pub struct RegistrationConfig {
     /// Accept assisted requests for a file (`mia app register --exe`, the
     /// tray: `RegisterFile`). `None` ⇒ on.
     pub assisted: Option<bool>,
+    /// Linux: let a caller whose path does not bind in the daemon's mount
+    /// namespace (a container reaching a bind-mounted helper socket) ask
+    /// for its own approval (`RegisterSelf`) as origin 5, "self, path
+    /// unbound": hashed from the kernel's handle on its image, with a
+    /// display path only, never a path constraint or path flag. `None` ⇒
+    /// off: such callers are refused (`path_unresolved`).
+    pub accept_container_callers: Option<bool>,
     /// Requests per uid per hour; `None` ⇒ 10.
     pub max_per_uid_per_hour: Option<u32>,
     /// Open (queued or pending) requests one requester (uid; Windows SID)
@@ -795,6 +802,11 @@ pub const ENV_OVERRIDES: &[EnvOverride] = &[
     env_override(
         "FERROGATE_REGISTRATION_ENABLE",
         "registration.enable",
+        false,
+    ),
+    env_override(
+        "FERROGATE_REGISTRATION_ACCEPT_CONTAINER_CALLERS",
+        "registration.accept_container_callers",
         false,
     ),
     env_override("FERROGATE_IMA_LOG", "attestation.ima_log", false),
@@ -1095,6 +1107,12 @@ impl Config {
         }
         if let Some(v) = get("FERROGATE_REGISTRATION_ENABLE") {
             self.registration.enable = Some(parse_bool_env("FERROGATE_REGISTRATION_ENABLE", &v)?);
+        }
+        if let Some(v) = get("FERROGATE_REGISTRATION_ACCEPT_CONTAINER_CALLERS") {
+            self.registration.accept_container_callers = Some(parse_bool_env(
+                "FERROGATE_REGISTRATION_ACCEPT_CONTAINER_CALLERS",
+                &v,
+            )?);
         }
         if let Some(v) = get("FERROGATE_IMA_LOG") {
             self.attestation.ima_log = Some(PathBuf::from(v));
@@ -1483,6 +1501,14 @@ impl Config {
     #[must_use]
     pub fn registration_assisted(&self) -> bool {
         self.registration.assisted.unwrap_or(true)
+    }
+
+    /// Whether callers whose path does not bind (containers) may register
+    /// themselves as origin 5 (`registration.accept_container_callers`,
+    /// default **off**).
+    #[must_use]
+    pub fn registration_accept_container_callers(&self) -> bool {
+        self.registration.accept_container_callers.unwrap_or(false)
     }
 
     /// Registration requests per uid per hour (default 10, at least 1).
@@ -2097,6 +2123,7 @@ windows_group = \"  \"",
                 | "FERROGATE_ALLOWLIST_PROPOSE"
                 | "FERROGATE_ALLOWLIST_SYNC"
                 | "FERROGATE_REGISTRATION_ENABLE"
+                | "FERROGATE_REGISTRATION_ACCEPT_CONTAINER_CALLERS"
                 | "FERROGATE_STATUS_ENABLE" => "1",
                 "FERROGATE_ALLOWLIST_MAX_AGE_SECS"
                 | "FERROGATE_ALLOWLIST_PROPOSE_INTERVAL_SECS"
@@ -2583,5 +2610,39 @@ windows_group = \"  \"",
         let (c, _) = Config::load_file(Some(&plain), None).unwrap();
         assert_eq!(c.allowlist_path(), default_allowlist_path(None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_callers_are_off_unless_configured_or_set_in_the_environment() {
+        // Off by default: an unconfigured agent keeps refusing callers whose
+        // path does not bind (`path_unresolved`).
+        let c = Config::from_toml("").unwrap();
+        assert!(!c.registration_accept_container_callers());
+        let c = Config::from_toml("[registration]\nenable = true").unwrap();
+        assert!(!c.registration_accept_container_callers());
+        let c = Config::from_toml("[registration]\naccept_container_callers = true").unwrap();
+        assert!(c.registration_accept_container_callers());
+        assert!(Config::from_toml("[registration]\naccept_container_caller = true").is_err());
+
+        let var = "FERROGATE_REGISTRATION_ACCEPT_CONTAINER_CALLERS";
+        let with = |v: &str| {
+            let mut c = Config::default();
+            c.apply_overrides(EnvOverrideScope::Full, |k| {
+                (k == var).then(|| v.to_string())
+            })
+            .map(|()| c.registration_accept_container_callers())
+        };
+        assert!(with("1").unwrap());
+        assert!(with("true").unwrap());
+        assert!(!with("0").unwrap());
+        assert!(
+            with("maybe").is_err(),
+            "a bad value is an error, not a default"
+        );
+        // The environment wins over the file.
+        let mut c = Config::from_toml("[registration]\naccept_container_callers = true").unwrap();
+        c.apply_overrides(EnvOverrideScope::Full, |k| (k == var).then(|| "0".into()))
+            .unwrap();
+        assert!(!c.registration_accept_container_callers());
     }
 }

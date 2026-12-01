@@ -31,10 +31,12 @@ use ferro_raft::apps::{
     UserIdentity, UserKind,
 };
 use ferro_raft::Cluster;
-use ferro_svid::app_docs::{AppRequestDoc, HOST_SETTABLE_FLAGS};
+use ferro_svid::app_docs::{
+    AppRequestDoc, CallerContext, HOST_SETTABLE_FLAGS, ORIGIN_SELF_UNBOUND,
+};
 use tonic::Status;
 
-use super::{events, ledger_status, new_id, now_millis, AppConfig};
+use super::{events, ledger_status, new_id, now_millis, unbound, AppConfig};
 use crate::host_auth::{exhausted, invalid_field, AuthenticatedHost, TIER_HOST_KEY};
 use crate::service::audit_record;
 use crate::state::CmisState;
@@ -98,6 +100,12 @@ pub struct Submission {
     pub requested_by_admin_id: Option<String>,
     /// Requester's note.
     pub reason: Option<String>,
+    /// Origin 5: the host could not bind the path (a container caller).
+    /// The path is display only and the request gets a placeholder lineage
+    /// ([`unbound`]); `origin` is then `SelfRegistration`.
+    pub path_unbound: bool,
+    /// Origin 5 only: the host's informational labels.
+    pub caller_context: Option<CallerContext>,
     /// Attestation tier of the host.
     pub host_tier: String,
     /// SPIFFE id of the host the request is about.
@@ -145,14 +153,21 @@ impl Submission {
         Self {
             host_uuid: host.host_uuid.clone(),
             client_request_id: uuid::Uuid::from_bytes(doc.client_request_id).to_string(),
-            // `ferro_svid::app_docs` admits only 1, 2 and 4 here.
-            origin: RequestOrigin::from_code(i64::from(doc.origin))
-                .unwrap_or(RequestOrigin::Observed),
+            // `ferro_svid::app_docs` admits only 1, 2, 4 and 5 here. Origin 5
+            // is recorded as `self`: the unbound path lives in the lineage,
+            // and the ledger's origin codes stay those every node reads.
+            origin: if doc.origin == ORIGIN_SELF_UNBOUND {
+                RequestOrigin::SelfRegistration
+            } else {
+                RequestOrigin::from_code(i64::from(doc.origin)).unwrap_or(RequestOrigin::Observed)
+            },
             target,
             requester_uid: Some(i64::from(doc.requested_by.uid)),
             requester_user_name: opt(doc.requested_by.name),
             requested_by_admin_id: None,
             reason: doc.reason.filter(|r| !r.is_empty()),
+            path_unbound: doc.origin == ORIGIN_SELF_UNBOUND,
+            caller_context: doc.caller_context,
             host_tier: host.tier.to_string(),
             proposer_spiffe_id: host.spiffe_id.clone(),
             binary: BinaryFacts {
@@ -191,11 +206,21 @@ pub struct Prepared {
 
 /// Validate the parts the document codec cannot (the path for its
 /// platform, the user identity) and derive the lineage and dedup keys.
+///
+/// An unbound (origin 5) submission never has its path parsed: it gets the
+/// per-hash placeholder lineage, a CMIS-composed display path and note
+/// ([`unbound`]), and loses every path-derived flag.
 pub fn prepare(mut s: Submission) -> Result<Prepared, Status> {
     let platform = Platform::from_code(s.binary.platform)
         .ok_or_else(|| invalid_field("bad_value", Some("binary.platform")))?;
-    let path_key = ferro_appid::path_key(platform, &s.binary.canonical_path)
-        .map_err(|e| invalid_field(e.reason(), Some("binary.canonical_path")))?;
+    let bin_sha = hex::encode(s.binary.sha384);
+    let path_key = if s.path_unbound {
+        s.binary.canonical_path = unbound::display_path(&s.binary.canonical_path);
+        unbound::unbound_path_key(&bin_sha)
+    } else {
+        ferro_appid::path_key(platform, &s.binary.canonical_path)
+            .map_err(|e| invalid_field(e.reason(), Some("binary.canonical_path")))?
+    };
     match s.target.kind {
         UserKind::Unix if s.target.uid.is_none() => {
             return Err(invalid_field("missing", Some("target_user.uid")));
@@ -206,7 +231,14 @@ pub fn prepare(mut s: Submission) -> Result<Prepared, Status> {
         _ => {}
     }
     // The requester's note is shown to approvers: no control characters.
-    s.reason = display(s.reason.take(), 200);
+    s.reason = if s.path_unbound {
+        Some(unbound::reason(
+            s.caller_context.as_ref(),
+            s.reason.as_deref(),
+        ))
+    } else {
+        display(s.reason.take(), 200)
+    };
     let b = &mut s.binary;
     b.declared_version = display(b.declared_version.take(), 64);
     b.product_name = display(b.product_name.take(), 128);
@@ -214,7 +246,9 @@ pub fn prepare(mut s: Submission) -> Result<Prepared, Status> {
     b.package_name = display(b.package_name.take(), 128);
     b.signer_subject = display(b.signer_subject.take(), 256);
     b.flags &= HOST_SETTABLE_FLAGS;
-    let bin_sha = hex::encode(s.binary.sha384);
+    if s.path_unbound {
+        b.flags &= !unbound::PATH_DERIVED_FLAGS;
+    }
     let dedup_key = dedup_key(&s.host_uuid, &path_key, &s.target, &bin_sha);
     Ok(Prepared {
         submission: s,
@@ -557,6 +591,11 @@ pub async fn submit(
         AutoDowngradeReason::AutoDisabled
     } else if !cfg.tier_allowed(host.tier) {
         AutoDowngradeReason::TierNotAllowed
+    } else if s.path_unbound {
+        // Never auto-approved: an unbound lineage cannot hold an
+        // auto-update approval (refused at approval time), so it has no
+        // parent; the ledger is not even asked.
+        AutoDowngradeReason::NoAutoParent
     } else {
         let checks = AutoChecks {
             now,
@@ -665,6 +704,8 @@ mod tests {
             requester_user_name: Some("alice".into()),
             requested_by_admin_id: None,
             reason: None,
+            path_unbound: false,
+            caller_context: None,
             host_tier: "tpm".into(),
             proposer_spiffe_id: "spiffe://t/host/h".into(),
             binary: BinaryFacts {
@@ -714,5 +755,49 @@ mod tests {
         let mut s = submission();
         s.target.uid = None;
         assert_eq!(prepare(s).unwrap_err().message(), "missing");
+    }
+
+    /// Origin 5: the path is never parsed or keyed on; the lineage is the
+    /// per-hash placeholder, the display path and note are CMIS's, and no
+    /// path-derived flag survives (above all `path_protected`).
+    #[test]
+    fn an_unbound_submission_gets_a_placeholder_lineage_and_no_path_flags() {
+        let unbound_sub = |path: &str| {
+            let mut s = submission();
+            s.path_unbound = true;
+            s.binary.canonical_path = path.into();
+            s.reason = Some("nightly job".into());
+            s.caller_context = Some(CallerContext {
+                container_id: Some("ab".repeat(32)),
+                ..CallerContext::default()
+            });
+            s
+        };
+        let p = prepare(unbound_sub("(container) /usr/bin/tool")).unwrap();
+        assert_eq!(p.path_key, unbound::unbound_path_key(&p.bin_sha));
+        assert_eq!(
+            p.submission.binary.canonical_path,
+            "(container, path unverified) /usr/bin/tool"
+        );
+        assert_eq!(
+            p.submission.binary.flags,
+            HOST_SETTABLE_FLAGS & !unbound::PATH_DERIVED_FLAGS
+        );
+        assert_eq!(p.submission.binary.flags & RiskFlags::PATH_PROTECTED, 0);
+        let note = p.submission.reason.as_deref().unwrap();
+        assert!(note.starts_with(unbound::APPROVER_HINT));
+        assert!(note.contains("container abababababab"));
+        assert!(note.ends_with("Note: nightly job"));
+
+        // Another container path of the same binary and user: one request.
+        let other = prepare(unbound_sub("(container) /srv/elsewhere")).unwrap();
+        assert_eq!(other.path_key, p.path_key);
+        assert_eq!(other.dedup_key, p.dedup_key);
+        // Never the lineage of the real path on the host.
+        let bound = prepare(submission()).unwrap();
+        assert_ne!(bound.path_key, p.path_key);
+        assert_ne!(bound.dedup_key, p.dedup_key);
+        // A path that is no canonical path at all is not an error here.
+        assert!(prepare(unbound_sub("relative/../x")).is_ok());
     }
 }

@@ -28,6 +28,7 @@
 //! the uid on Unix and by the full user SID on Windows
 //! ([`ledger::Requester`]).
 
+pub mod container;
 pub mod identify;
 pub mod ledger;
 pub mod limiter;
@@ -43,7 +44,7 @@ use ferro_proto::v1::{
 };
 use ferro_svid::app_docs::{
     encode_app_request, encode_app_status, AppRequestDoc, AppStatusDoc, RequestedBy, TargetUser,
-    APP_REQUEST_CONTEXT, APP_STATUS_CONTEXT,
+    APP_REQUEST_CONTEXT, APP_REQUEST_V2, APP_STATUS_CONTEXT, ORIGIN_SELF_UNBOUND,
 };
 use futures::future::BoxFuture;
 use mia_helper_proto::{
@@ -82,6 +83,10 @@ const APPROVED_RETRY_SECS: u32 = 5;
 /// administrator decides them or they expire.
 const OPEN_CAP_RETRY_SECS: u32 = 3600;
 
+/// How long an origin-5 request waits before it is offered again to a CMIS
+/// that does not know origin 5 yet (upgrade CMIS first, then agents).
+const UNSUPPORTED_RETRY_SECS: i64 = 6 * 3600;
+
 /// Registration settings.
 #[derive(Debug, Clone)]
 pub struct RegistrarConfig {
@@ -89,6 +94,9 @@ pub struct RegistrarConfig {
     pub enable: bool,
     /// `registration.assisted` (`RegisterFile`).
     pub assisted: bool,
+    /// `registration.accept_container_callers`: a `RegisterSelf` caller
+    /// whose path does not bind may register as origin 5 (Linux).
+    pub accept_container_callers: bool,
     /// `registration.max_per_uid_per_hour`.
     pub max_per_uid_per_hour: u32,
     /// `registration.max_open_per_uid`: open (queued or pending) requests
@@ -111,6 +119,7 @@ impl RegistrarConfig {
         Ok(Self {
             enable: config.registration_enabled(),
             assisted: config.registration_assisted(),
+            accept_container_callers: config.registration_accept_container_callers(),
             max_per_uid_per_hour: config.registration_max_per_uid_per_hour(),
             max_open_per_uid: config.registration_max_open_per_uid(),
             ledger_path: config.registration_ledger_path(),
@@ -329,14 +338,23 @@ impl Registrar {
             if ledger.open_count(&who) >= max_open || !ledger.make_room() {
                 return refuse(RegErrorCode::RateLimited, Some(OPEN_CAP_RETRY_SECS));
             }
-            // 1 self (the app's own image), 2 assisted (a file named by a
-            // user, root or the tray).
+            // 1 self (the app's own image), 5 self with an unbound path (a
+            // container caller), 2 assisted (a file named by a user, root or
+            // the tray).
             let origin = match subject_kind {
+                SubjectKind::RunningImage if identified.unbound => ORIGIN_SELF_UNBOUND,
                 SubjectKind::RunningImage => 1,
                 SubjectKind::File => 2,
             };
+            let caller_context = identified.caller_context.filter(|c| !c.is_empty());
             let doc = AppRequestDoc {
-                v: ferro_svid::host_call::DOC_VERSION,
+                // Version 2 only when it carries labels: an unlabelled
+                // request keeps the version-1 bytes.
+                v: if caller_context.is_some() {
+                    APP_REQUEST_V2
+                } else {
+                    ferro_svid::host_call::DOC_VERSION
+                },
                 // Filled from the host credentials at each submission.
                 host_uuid: String::new(),
                 issued_at: now,
@@ -349,6 +367,7 @@ impl Registrar {
                 },
                 reason: reason.filter(|r| !r.trim().is_empty()),
                 binary: identified.binary,
+                caller_context,
             };
             let entry = LedgerEntry {
                 local_id: crate::host_api::random_uuid(),
@@ -434,9 +453,12 @@ impl Registrar {
             .await
             .map_err(|e| IdentifyFailure::Internal(e.to_string()))?;
         let cfg = self.inner.cfg.identify.clone();
+        let accept_container_callers = self.inner.cfg.accept_container_callers;
         let caller = caller.clone();
         tokio::task::spawn_blocking(move || match subject {
-            Subject::RunningImage => identify::running_image(&caller, &cfg),
+            Subject::RunningImage => {
+                identify::running_image(&caller, &cfg, accept_container_callers)
+            }
             Subject::File(file) => identify_file(file, &cfg),
         })
         .await
@@ -537,6 +559,28 @@ impl Registrar {
     }
 
     async fn on_submit_error(&self, local_id: &[u8; ID_LEN], status: &tonic::Status, now: i64) {
+        let origin = {
+            let ledger = self.inner.ledger.lock().await;
+            ledger
+                .get(local_id)
+                .and_then(|e| e.doc.as_ref())
+                .map(|d| d.origin)
+        };
+        if origin.is_some_and(|o| refused_as_unsupported(o, status)) {
+            // An older CMIS: the request is not invalid, the server is
+            // behind. It stays queued (server_unsupported) and is offered
+            // again later, never refused for good.
+            tracing::warn!(
+                reason = "server_unsupported",
+                field = field_of(status).unwrap_or(""),
+                "CMIS does not accept container-caller requests yet; request stays queued"
+            );
+            self.update(local_id, now, |e| {
+                e.next_attempt_at = now.saturating_add(UNSUPPORTED_RETRY_SECS);
+            })
+            .await;
+            return;
+        }
         match status.code() {
             // The request itself can never be accepted.
             Code::InvalidArgument | Code::PermissionDenied => {
@@ -716,6 +760,25 @@ fn identify_file(
         let _ = (file, cfg);
         Err(IdentifyFailure::NotEligible("unsupported_platform"))
     }
+}
+
+/// The `x-ferrogate-field` CMIS named in a refusal, if any.
+fn field_of(status: &tonic::Status) -> Option<&str> {
+    status
+        .metadata()
+        .get("x-ferrogate-field")
+        .and_then(|v| v.to_str().ok())
+}
+
+/// Whether `status` is an older CMIS refusing an origin-5 document it
+/// cannot read (pure): `INVALID_ARGUMENT` on `origin` (origin 5 unknown) or
+/// `malformed` (version 2 or `caller_context` unknown). The document was
+/// validated by this build before it was sent, so neither answer can mean
+/// the request itself is wrong. Any other refusal stays final.
+fn refused_as_unsupported(origin: u8, status: &tonic::Status) -> bool {
+    origin == ORIGIN_SELF_UNBOUND
+        && status.code() == Code::InvalidArgument
+        && (field_of(status) == Some("origin") || status.message() == "malformed")
 }
 
 /// The local state of a CMIS request state.

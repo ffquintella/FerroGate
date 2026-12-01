@@ -502,6 +502,8 @@ async fn approving_ones_own_request_with_the_policy_off_needs_mfa_and_is_flagged
         requester_user_name: None,
         requested_by_admin_id: Some(w.approver.admin_id.clone()),
         reason: None,
+        path_unbound: false,
+        caller_context: None,
         host_tier: "tpm".into(),
         proposer_spiffe_id: w.host.spiffe_id.clone(),
         binary: cmis::apps::intake::BinaryFacts {

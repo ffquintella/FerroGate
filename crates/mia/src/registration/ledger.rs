@@ -292,7 +292,8 @@ impl Ledger {
     }
 
     /// An open (queued or pending) entry of `who` for the same binary, path
-    /// and target user.
+    /// and target user. Every unbound (container) display path counts as
+    /// one placeholder path ([`dedup_path`]).
     #[must_use]
     pub fn open_duplicate(
         &self,
@@ -305,7 +306,7 @@ impl Ledger {
             e.state.is_open()
                 && e.owned_by(who)
                 && e.target_uid == target_uid
-                && e.path == path
+                && dedup_path(&e.path) == dedup_path(path)
                 && e.bin_sha == bin_sha
         })
     }
@@ -391,6 +392,20 @@ impl Ledger {
             *slot = slot.saturating_add(1);
         }
         c
+    }
+}
+
+/// The path an entry is deduplicated on: its canonical path, or one fixed
+/// placeholder for every unbound (container) display path. An unbound
+/// request is admitted by host, uid and hash only, so the same binary of
+/// the same requester is one request whatever container shows it.
+#[must_use]
+pub fn dedup_path(path: &str) -> &str {
+    use super::identify::UNBOUND_PATH_PREFIX;
+    if path.starts_with(UNBOUND_PATH_PREFIX) {
+        UNBOUND_PATH_PREFIX
+    } else {
+        path
     }
 }
 
@@ -633,5 +648,50 @@ pub(crate) mod tests {
         std::fs::write(&path, b"not cbor").unwrap();
         assert_eq!(Ledger::open(&path).entries().len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unbound_requests_deduplicate_on_requester_user_and_hash_only() {
+        let sha = hex::encode([1u8; 48]);
+        let mut e = entry(1, 1000, LocalState::Queued, 10);
+        e.path = "(container) /app/api".into();
+        let mut ledger = Ledger {
+            path: PathBuf::from("unused"),
+            entries: vec![e],
+        };
+        let alice = Requester::uid(1000);
+        // Another container path of the same binary: the same request.
+        assert!(ledger
+            .open_duplicate(&alice, Some(1000), "(container) /srv/other", &sha)
+            .is_some());
+        // Never a bound path, another hash, user or requester.
+        assert!(ledger
+            .open_duplicate(&alice, Some(1000), "/app/api", &sha)
+            .is_none());
+        assert!(ledger
+            .open_duplicate(
+                &alice,
+                Some(1000),
+                "(container) /app/api",
+                &hex::encode([2u8; 48])
+            )
+            .is_none());
+        assert!(ledger
+            .open_duplicate(&alice, Some(1001), "(container) /app/api", &sha)
+            .is_none());
+        assert!(ledger
+            .open_duplicate(
+                &Requester::uid(1001),
+                Some(1000),
+                "(container) /app/api",
+                &sha
+            )
+            .is_none());
+        // A closed request is no duplicate.
+        ledger.entries[0].state = LocalState::Denied;
+        assert!(ledger
+            .open_duplicate(&alice, Some(1000), "(container) /app/api", &sha)
+            .is_none());
+        assert_eq!(dedup_path("/opt/app1"), "/opt/app1");
     }
 }

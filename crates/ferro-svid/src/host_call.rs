@@ -32,7 +32,11 @@ pub const AUDIT_FORWARD_CONTEXT: &[u8] = b"ferrogate-audit-forward-v1";
 /// never be replayed as, or made from, another RPC's signature.
 pub const ROTATE_CONTEXT: &[u8] = b"ferrogate-rotate-v1";
 
-/// The only document version this build reads or writes.
+/// The document version of every host call document. The one exception is
+/// the app request document, which this build also reads and writes as
+/// [`crate::app_docs::APP_REQUEST_V2`] when it carries a caller context;
+/// bumping this constant instead would make an older CMIS refuse every host
+/// call (audit forwarding, renewal, allowlist sync), not just the new field.
 pub const DOC_VERSION: u8 = 1;
 
 /// Length of the replay-protection nonce.

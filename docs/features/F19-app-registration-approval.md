@@ -398,6 +398,10 @@ process in MIA's namespace keeps its last path (`deleted_on_disk`) but is never
 containers or other mount namespaces (Flatpak, Snap, `unshare`) can therefore
 neither register nor match path-constrained entries, and MIA itself must run in
 the host's initial mount namespace (no `PrivateTmp=`/`ProtectSystem=` drop-ins).
+The opt-in `registration.accept_container_callers` lets such a caller register
+itself without any path, as origin 5 "self, path unbound" (hash-checked image,
+display-only path, per-hash placeholder lineage in CMIS, any-path manual
+approvals only); see [mia.md](../mia.md#container-callers-accept_container_callers-linux-opt-in).
 
 Domain-separated hashes (`ferro-svid`) used in the v2 document:
 
