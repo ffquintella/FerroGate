@@ -37,6 +37,8 @@ record them.
 
 ### Fixed
 
+- Rotate the CMIS container log daily. The entrypoint teed output into `/opt/ferrogate/logs/cmis.log` with `tee -a` and nothing ever rotated it, so the file grew without bound despite the image's "rotating log" comment. The new `ferrogate-logrotate.sh` copy-truncates it at every UTC midnight into `cmis.log.<date>.gz` and keeps `FERROGATE_LOG_RETAIN_DAYS` (default 14) copies; lines written between the copy and the truncation are lost from the file but remain on the container's stdout. Tests: `sh docker/test-logrotate.sh` (run on macOS; not run inside the image).
+
 - Stop the tray offering "Sync the allowlist now" when the agent refused the sync with `no_key`. Without `allowlist.key` (the CMIS enrollment key) a sync can never verify a body, so the Recovery tab now points only to the allowlist provisioning guide, where `mia allowlist-key fetch` is explained.
 
 - The tray's Recovery tab no longer lists the elevated "Resync the allowlist" next to the user-level "Sync the allowlist now": it shows only the one that applies (the user-level action when the snapshot carries a sync summary, the administrator resync otherwise), so an operator on a host with `allowlist.sync` is no longer led to the action that asks for an administrator.

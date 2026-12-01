@@ -12,7 +12,8 @@
 # log driver) and a file under $FERROGATE_LOG_DIR (a mountable volume). The
 # server is exec'd as the foreground process so tini delivers signals straight
 # to it; tee runs in the background reading from a FIFO and exits when the
-# server closes the pipe.
+# server closes the pipe. A second background process rotates the log file
+# daily (see ferrogate-logrotate.sh; FERROGATE_LOG_RETAIN_DAYS, default 14).
 set -eu
 
 # The bundled operator CLI is short-lived and writes to stdout — exec it
@@ -39,4 +40,6 @@ mkdir -p "$LOG_DIR"
 PIPE="$(mktemp -u)"
 mkfifo "$PIPE"
 tee -a "$LOG_FILE" < "$PIPE" &
+# Rotate the log file daily (UTC midnight) so it does not grow without bound.
+/usr/local/bin/ferrogate-logrotate.sh "$LOG_FILE" &
 exec "$SERVER" "$@" > "$PIPE" 2>&1

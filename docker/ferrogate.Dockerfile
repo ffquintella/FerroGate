@@ -85,6 +85,7 @@ RUN mkdir -p /opt/ferrogate/logs /var/lib/ferrogate/audit /var/lib/ferrogate/iss
 COPY --from=builder /src/target/release/cmis /usr/local/bin/cmis
 COPY --from=builder /src/target/release/ferrogate /usr/local/bin/ferrogate
 COPY docker/ferrogate-entrypoint.sh /usr/local/bin/ferrogate-entrypoint.sh
+COPY docker/ferrogate-logrotate.sh /usr/local/bin/ferrogate-logrotate.sh
 
 # ---------------------------------------------------------------------------
 # FerroGate configuration variables (override with `docker run -e ...`).
@@ -92,8 +93,11 @@ COPY docker/ferrogate-entrypoint.sh /usr/local/bin/ferrogate-entrypoint.sh
 # ---------------------------------------------------------------------------
 # Tracing verbosity (EnvFilter).
 ENV RUST_LOG=info
-# Directory the entrypoint tees tracing output into (mountable volume).
+# Directory the entrypoint tees tracing output into (mountable volume). The log
+# is rotated daily at UTC midnight into cmis.log.<date>.gz.
 ENV FERROGATE_LOG_DIR=/opt/ferrogate/logs
+# How many rotated daily logs to keep.
+ENV FERROGATE_LOG_RETAIN_DAYS=14
 # --- CMIS ---
 ENV CMIS_LISTEN=0.0.0.0:8443
 ENV CMIS_AUDIT_ROOT=/var/lib/ferrogate/audit
