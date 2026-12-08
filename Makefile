@@ -59,6 +59,36 @@ ifeq ($(OS),Windows_NT)
   SHELL := $(GIT_SH)
   .SHELLFLAGS := -c
   export PATH := $(call fg-updir,$(GIT_SH));$(PATH)
+
+  # ── protoc: find it even when the installer has not reached this shell ─────
+  #
+  # `winget install Google.Protobuf` only edits the *user* PATH, so the shell
+  # that ran it — and every make started from it — still fails with "protoc not
+  # found" until it is restarted. Look through PATH first, then the usual
+  # package-manager locations, and export PROTOC (plus its directory on PATH)
+  # for cargo build scripts (prost/tonic) and scripts/build-msi-windows.sh.
+  # PROTOC=... from the environment or the command line always wins.
+  #
+  # The path is handed back as a Windows path (`cygpath -m`): prost-build spawns
+  # it through the Win32 API, which cannot resolve an MSYS `/c/...` path.
+  ifndef PROTOC
+    PROTOC := $(strip $(shell p="$$(command -v protoc 2>/dev/null)"; \
+      if [ -z "$$p" ]; then \
+        for c in "$$LOCALAPPDATA/Microsoft/WinGet/Packages/Google.Protobuf_"*/bin/protoc.exe \
+                 "$$USERPROFILE/scoop/shims/protoc.exe" \
+                 "$$ProgramData/chocolatey/bin/protoc.exe" \
+                 "$$ProgramFiles/protoc/bin/protoc.exe" \
+                 /ucrt64/bin/protoc.exe /mingw64/bin/protoc.exe; do \
+          if [ -x "$$c" ]; then p="$$c"; break; fi; \
+        done; \
+      fi; \
+      if [ -n "$$p" ]; then cygpath -m "$$p"; fi))
+  endif
+  ifneq ($(PROTOC),)
+    # Exported so cargo build scripts and sub-makes skip the lookup.
+    export PROTOC
+    export PATH := $(call fg-updir,$(PROTOC));$(PATH)
+  endif
 endif
 
 # Default target: list available targets with their descriptions.
