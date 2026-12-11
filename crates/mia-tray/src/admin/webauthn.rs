@@ -5,7 +5,7 @@
 //! trait. This module only picks the platform backend.
 
 //! macOS and Linux (feature `fido2-hid`): CTAP2 over USB HID (`admin::ctap`,
-//! Mozilla's `authenticator` crate). The key's touch, choice and PIN prompts
+//! the `ctap-hid-fido2` crate). The key's touch, choice and PIN prompts
 //! appear in the admin window through a [`KeyPrompt`], since raw HID has no
 //! operating-system prompt.
 
@@ -26,10 +26,11 @@ use tracing_subscriber::registry::LookupSpan;
 
 use super::keyprompt::KeyPrompt;
 
-/// The CTAP library's log target. Its `log` records, which the subscriber
-/// forwards to `tracing`, carry credential ids, PIN hashes and raw HID
-/// frames at debug and trace level.
-pub const KEY_LIBRARY_TARGET: &str = "authenticator";
+/// The CTAP library's log target. `ctap-hid-fido2` 3.6.1 emits no `log`
+/// records (its hex dumps of HID frames go to stdout, and only when its
+/// `enable_log` is set, which `admin::ctap` never does); its target stays
+/// filtered so that a later version's debug records cannot reach the log.
+pub const KEY_LIBRARY_TARGET: &str = "ctap_hid_fido2";
 
 /// The security-key backend of this platform and the window's side of its
 /// ceremonies.
@@ -164,12 +165,12 @@ mod tests {
         let layer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_writer(move || writer.clone())
-            .with_filter(log_filter(EnvFilter::new("trace,authenticator=trace")));
+            .with_filter(log_filter(EnvFilter::new("trace,ctap_hid_fido2=trace")));
         let subscriber = tracing_subscriber::registry().with(layer);
         tracing::subscriber::with_default(subscriber, || {
-            tracing::error!(target: "authenticator::ctap2::commands::client_pin", "pin_hash = 0x1234");
-            tracing::trace!(target: "authenticator", "sending key_handle");
-            tracing::info!(target: "authenticators_elsewhere", "kept too");
+            tracing::error!(target: "ctap_hid_fido2::fidokey::pin::client_pin", "pin_hash = 0x1234");
+            tracing::trace!(target: "ctap_hid_fido2", "sending key_handle");
+            tracing::info!(target: "ctap_hid_fido2_elsewhere", "kept too");
             tracing::info!(target: "mia_tray::admin", "kept");
         });
         let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();

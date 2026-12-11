@@ -302,7 +302,8 @@ $ make deny-tray   # cargo-deny over the GUI dependency graph
 
 On Linux these need `libgtk-3-dev libxdo-dev libayatana-appindicator3-dev`
 (runtime: `libgtk-3-0 libxdo3 libayatana-appindicator3-1`), and the admin
-client (security keys over USB HID) also `libudev-dev` (runtime: `libudev1`). The
+client (security keys over USB HID, hidapi's C hidraw backend) also
+`libudev-dev` (runtime: `libudev1`). The
 `.github/workflows/mia-tray.yml` workflow builds, lints and tests the GUI on
 Linux, macOS and Windows.
 
@@ -471,17 +472,20 @@ site; user verification is always required. The authenticator is reached
 through the `ferrogate_admin_client::webauthn::Authenticator` trait.
 
 - **macOS and Linux:** FIDO2 keys (YubiKey and the like) over USB, CTAP2
-  through Mozilla's `authenticator` crate. The window says when to touch the
-  key, or which of several keys to touch. **The PIN is typed in this window**:
+  through the `ctap-hid-fido2` crate (hidapi). The window says when to touch
+  the key, or which of several keys to touch (choosing a key needs CTAP 2.1
+  keys; with older ones keep a single key plugged in), and waits while no key
+  is plugged in. **The PIN is typed in this window**:
   raw USB HID has no system PIN prompt, so this is the one secret the client
   handles that is not for CMIS. It goes into a masked field (dots only, fed
   from the key events, never a text widget, at most 63 bytes, at least 4
   characters), is handed to the key and nowhere else (never to CMIS, a file,
   the clipboard or the log), and is wiped on submit, **Cancel**/`Esc`,
   sign-out, the idle lock and close. A wrong PIN is asked again, with a warning on the last attempt.
-  Keys with a built-in fingerprint reader use it instead of the PIN. The
-  library's own log (credential ids, PIN hashes, HID frames) is dropped
-  whatever `MIA_TRAY_LOG` says. A new key is registered with `none`
+  Keys with a built-in fingerprint reader use it instead of the PIN, and
+  fall back to the PIN when it fails or the key refuses it. The library's debug
+  output (HID frames) stays off and its log target is dropped whatever
+  `MIA_TRAY_LOG` says. A new key is registered with `none`
   attestation. On Linux the logged-in user needs access to the key's
   `/dev/hidraw*` node (systemd's `uaccess` rule for FIDO devices grants it on
   current distributions).

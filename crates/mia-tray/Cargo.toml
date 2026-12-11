@@ -63,11 +63,13 @@ admin-core = [
     "dep:sha2",
 ]
 # FIDO2 security keys over USB HID (CTAP2) for the administrator client on
-# macOS and Linux, through Mozilla's `authenticator` crate with its pure-Rust
-# crypto back end (no NSS, no OpenSSL). The PIN is typed in the admin window
-# (`admin::keyprompt`). Elsewhere (Windows) it adds nothing: `platform()`
-# stays `None` there. On Linux it links libudev (`libudev-dev` to build).
-fido2-hid = ["admin-core", "dep:authenticator", "dep:ciborium"]
+# macOS and Linux, through the `ctap-hid-fido2` crate (hidapi for the HID
+# transport, `ring` for the PIN protocol; no NSS, no OpenSSL). The PIN is typed
+# in the admin window (`admin::keyprompt`). Elsewhere (Windows) it adds
+# nothing: `platform()` stays `None` there. hidapi compiles its C backend with
+# `cc` (IOKit on macOS; hidraw on Linux, which links libudev: `libudev-dev` and
+# a C compiler to build, `libudev1` at run time).
+fido2-hid = ["admin-core", "dep:ctap-hid-fido2", "dep:ciborium"]
 # FIDO2 security keys on Windows through the system's WebAuthn API
 # (`webauthn.dll`, loaded from System32 at run time) via the
 # `ferro-winwebauthn` FFI crate, which holds the backend's only `unsafe`.
@@ -143,12 +145,15 @@ winit = { version = "0.30", optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", optional = true }
 
-# Administrator client, feature `fido2-hid`: CTAP2 over USB HID (IOKit on
-# macOS, hidraw + libudev on Linux). Never in the `mia-tray` graph
-# (`make check-tray-isolation`). Not built on Windows, where raw FIDO HID
-# access needs an elevated process (`fido2-windows` uses `webauthn.dll`).
+# Administrator client, feature `fido2-hid`: CTAP2 over USB HID (hidapi: IOKit
+# on macOS, statically built hidraw backend + libudev on Linux). Never in the
+# `mia-tray` graph (`make check-tray-isolation`). Not built on Windows, where
+# raw FIDO HID access needs an elevated process (`fido2-windows` uses
+# `webauthn.dll`). Pinned exactly: the library reports a key's CTAP status only
+# inside its error text, which `admin::ctap` reads for the status byte, so a
+# new version must be reviewed (and that parser re-checked) before it is taken.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-authenticator = { version = "0.5", optional = true, default-features = false, features = ["crypto_rust"] }
+ctap-hid-fido2 = { version = "=3.6.1", optional = true, default-features = false, features = ["ring"] }
 
 # Windows: the Program Files and Windows directories for the elevation trust
 # rule come from HKLM, not from environment variables the user controls.
