@@ -27,7 +27,7 @@ anyhow      = { workspace = true }
 # service-main macro expands to `unsafe` glue, so it lives in this crate
 # (mia is `#![forbid(unsafe_code)]`) rather than in mia itself.
 windows-service = "0.8"
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Pipes",
     "Win32_System_Threading",
